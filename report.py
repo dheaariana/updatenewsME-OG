@@ -86,11 +86,14 @@ def preview(frame, year, icp, updated, hba=None):
         h+=f'<tr><td class="name">{escape(str(r["Crude"]))}<br><small style="font-weight:normal">{escape(str(r["Notes"]))}</small></td>'+''.join(f'<td>{fmt(r[m],local=True)}</td>' for m in icp.columns[2:])+'</tr>'
     h+='</table>'
     if hba is not None:
-        h+='<table><colgroup><col style="width:10%"><col style="width:10%">'+''.join('<col>' for _ in MONTHS)+'</colgroup>'
+        h+='<table><colgroup><col style="width:18%"><col style="width:10%">'+''.join('<col>' for _ in MONTHS)+'</colgroup>'
         h+=f'<tr><th class="source" colspan="14" style="background:#a76524;font-size:20px">Harga Batu Bara Acuan {year} (USD/ton)<br><small>(Source: Kementerian ESDM, Updated: Monthly)</small></th></tr>'
-        h+='<tr class="month" style="background:#d69a4a"><th>Coal</th><th>Periode</th>'+''.join(f'<th>{escape(m)}</th>' for m in MONTHS)+'</tr>'
-        for _,r in hba.iterrows():
-            h+=f'<tr><td class="name">{escape(str(r["Coal"]))}<br><small style="font-weight:normal">{escape(str(r["Calorie"]))}</small></td><td>{escape(str(r["Periode"]))}</td>'+''.join(f'<td>{fmt(r[m],local=True)}</td>' for m in MONTHS)+'</tr>'
+        h+='<tr class="month" style="background:#d69a4a"><th>Jenis HBA</th><th>Periode</th>'+''.join(f'<th>{escape(m)}</th>' for m in MONTHS)+'</tr>'
+        for i in range(0, len(hba), 2):
+            pair = hba.iloc[i:i+2]
+            for j,(_,r) in enumerate(pair.iterrows()):
+                label = (f'<td class="name" rowspan="2" style="vertical-align:middle;text-align:left">{escape(str(r["Coal"]))}<br><small style="font-weight:normal">(kalori {escape(str(r["Calorie"]))})</small></td>' if j == 0 else '')
+                h+=f'<tr>{label}<td>{escape(str(r["Periode"]))}</td>'+''.join(f'<td>{fmt(r[m],local=True)}</td>' for m in MONTHS)+'</tr>'
         h+='</table>'
     return h+'</div>' 
 
@@ -169,15 +172,21 @@ def png(frame,year,icp,updated,hba=None):
         y-=85
     if hba is not None:
         box(20,y-70,width-40,70,'#a76524');txt(width/2,y-25,f'Harga Batu Bara Acuan {year} (USD/ton)',16,'white',True);txt(width/2,y-52,'(Source: Kementerian ESDM, Updated: Monthly)',10,'white');y-=70
-        first=155;second=125;cell=(width-40-first-second)/12
-        box(20,y-38,first+second,38,'#d69a4a');txt(20+(first+second)/2,y-19,'Coal / Periode',12,'white',True)
+        first=210;second=125;cell=(width-40-first-second)/12
+        box(20,y-38,first,38,'#d69a4a');txt(20+first/2,y-19,'Jenis HBA',12,'white',True)
+        box(20+first,y-38,second,38,'#d69a4a');txt(20+first+second/2,y-19,'Periode',12,'white',True)
         for j,m in enumerate(MONTHS):
             x=20+first+second+j*cell;box(x,y-38,cell,38,'#d69a4a');txt(x+cell/2,y-19,m,10,'white',True)
         y-=38
-        for _,r in hba.iterrows():
-            box(20,y-58,first,58,'#fff8f2');txt(28,y-19,r['Coal'],11,bold=True,ha='left');txt(28,y-39,r['Calorie'],8,ha='left')
-            box(20+first,y-58,second,58,'#fff8f2');txt(20+first+second/2,y-29,r['Periode'],10)
-            for j,m in enumerate(MONTHS):
-                x=20+first+second+j*cell;box(x,y-58,cell,58,'#fff8f2');txt(x+cell/2,y-29,fmt(r[m],local=True),9)
-            y-=58
+        for i in range(0, len(hba), 2):
+            pair=hba.iloc[i:i+2]
+            for k,(_,r) in enumerate(pair.iterrows()):
+                if k == 0:
+                    box(20,y-116,first,116,'#fff8f2')
+                    txt(30,y-43,r['Coal'],12,bold=True,ha='left')
+                    txt(30,y-69,f"(kalori {r['Calorie']})",9,ha='left')
+                box(20+first,y-58,second,58,'#fff8f2');txt(20+first+second/2,y-29,r['Periode'],10)
+                for j,m in enumerate(MONTHS):
+                    x=20+first+second+j*cell;box(x,y-58,cell,58,'#fff8f2');txt(x+cell/2,y-29,fmt(r[m],local=True),9)
+                y-=58
     out=BytesIO();fig.savefig(out,format='png',facecolor='white');plt.close(fig);return out.getvalue()
