@@ -342,7 +342,108 @@ def collect_public():
 
 
 
+def merge_auto_with_manual(existing_frame, fetched_frame):
+    """Use fresh public values where available; retain prior/manual values where fetch is blank or fallback text."""
+    if existing_frame is None or existing_frame.empty:
+        return fetched_frame.copy()
+    old = existing_frame.set_index("Komoditas")
+    new = fetched_frame.copy()
+    missing_tokens = {"", "—", "-", "nan", "none", "belum diambil"}
+    for idx, row in new.iterrows():
+        name = row["Komoditas"]
+        if name not in old.index:
+            continue
+        for col in new.columns:
+            if col == "Komoditas":
+                continue
+            incoming = row.get(col)
+            incoming_text = str(incoming).strip().lower() if incoming is not None else ""
+            is_missing = pd.isna(incoming) if not isinstance(incoming, str) else incoming_text in missing_tokens
+            if col == "Reason" and isinstance(incoming, str) and "belum berhasil dibaca" in incoming.lower():
+                is_missing = True
+            if is_missing:
+                previous = old.at[name, col] if col in old.columns else None
+                if previous is not None and not pd.isna(previous) and str(previous).strip().lower() not in missing_tokens:
+                    new.at[idx, col] = previous
+    return new
+
+
 HBA_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+def default_hba_frame():
+    """Initial editable 2026 HBA values transcribed from the user's reference table."""
+    rows = [
+        ["HBA 1", "Periode I", 72.23, 73.96, 71.29, 72.28, 79.56, 84.53, 90.94, 93.27, 95.05, 90.60, 97.85, 103.40],
+        ["HBA 1", "Periode II", 71.61, 71.74, 71.55, 77.71, 80.34, 88.40, 89.90, 96.92, 93.94, 93.62, 100.11, float("nan")],
+        ["HBA 2", "Periode I", 47.05, 48.21, 47.64, 49.99, 55.66, 58.81, 62.59, 65.48, 65.06, 63.45, 69.28, 75.52],
+        ["HBA 2", "Periode II", 48.39, 47.34, 48.32, 52.84, 57.61, 60.19, 63.25, 65.81, 63.17, 66.10, 72.65, float("nan")],
+        ["HBA 3", "Periode I", 35.13, 35.83, 34.25, 35.23, 38.76, 40.32, 41.91, 45.27, 44.15, 43.84, 46.64, 51.57],
+        ["HBA 3", "Periode II", 35.38, 33.85, 34.25, 38.30, 39.35, 41.19, 45.08, 45.34, 44.53, 45.53, 50.05, float("nan")],
+    ]
+    return pd.DataFrame(rows, columns=["Coal", "Periode"] + HBA_MONTHS)
+
+def merge_hba_records_into_frame(base_frame, records):
+    """Overlay non-empty ESDM values; keep manually entered values if a source value is absent."""
+    merged = base_frame.copy()
+    for rec in records:
+        period = rec.get("period")
+        month_index = int(rec.get("month", 0)) - 1
+        if period not in ("Periode I", "Periode II") or not 0 <= month_index < 12:
+            continue
+        month = HBA_MONTHS[month_index]
+        row_mask = (merged["Coal"] == "HBA 1") & (merged["Periode"] == period)
+        for label in ("HBA 1", "HBA 2", "HBA 3"):
+            value = rec.get(label)
+            row_mask = (merged["Coal"] == label) & (merged["Periode"] == period)
+            if value is not None and pd.notna(value):
+                merged.loc[row_mask, month] = float(value)
+    return merged
+
+
+def dashboard_manual_backup():
+    """Export every editable dashboard table to one portable JSON backup."""
+    def records_clean(frame):
+        clean = frame.copy()
+        clean = clean.where(pd.notna(clean), None)
+        return clean.to_dict(orient="records")
+    payload = {
+        "format": "commodity_dashboard_manual_backup_v1",
+        "commodity": records_clean(st.session_state.frame),
+        "icp": records_clean(st.session_state.icp_monthly),
+        "hba": records_clean(st.session_state.hba_manual_frame),
+        "icp_year": int(st.session_state.get("icp_year_value", TODAY.year)),
+        "hba_year": int(st.session_state.get("hba_checked_year", TODAY.year)),
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2, default=str).encode("utf-8")
+
+
+def restore_dashboard_manual_backup(raw_bytes):
+    """Validate and restore all manual tables from a dashboard JSON backup."""
+    payload = json.loads(raw_bytes.decode("utf-8-sig"))
+    if payload.get("format") != "commodity_dashboard_manual_backup_v1":
+        raise ValueError("Format file bukan backup dashboard komoditas.")
+    commodity = pd.DataFrame(payload.get("commodity", []))
+    icp = pd.DataFrame(payload.get("icp", []))
+    hba = pd.DataFrame(payload.get("hba", []))
+    if list(commodity.columns) != COLS or set(commodity["Komoditas"]) != set(NAMES):
+        raise ValueError("Struktur tabel komoditas tidak sesuai.")
+    icp_required = ["Crude", "Notes"] + MONTHS
+    if list(icp.columns) != icp_required or len(icp) < 1:
+        raise ValueError("Struktur tabel ICP tidak sesuai.")
+    hba_required = ["Coal", "Periode"] + HBA_MONTHS
+    if list(hba.columns) != hba_required or len(hba) != 6:
+        raise ValueError("Struktur tabel HBA tidak sesuai.")
+    if set(hba["Coal"]) != {"HBA 1", "HBA 2", "HBA 3"} or set(hba["Periode"]) != {"Periode I", "Periode II"}:
+        raise ValueError("Baris HBA harus berisi HBA 1–3 dan Periode I–II.")
+    st.session_state.frame = commodity[COLS].copy()
+    st.session_state.icp_monthly = icp[icp_required].copy()
+    st.session_state.hba_manual_frame = hba[hba_required].copy()
+    st.session_state.icp_year_value = int(payload.get("icp_year", TODAY.year))
+    st.session_state.hba_checked_year = int(payload.get("hba_year", TODAY.year))
+    st.session_state.editor_revision = st.session_state.get("editor_revision", 0) + 1
+    st.session_state.icp_revision = st.session_state.get("icp_revision", 0) + 1
+    st.session_state.hba_editor_revision = st.session_state.get("hba_editor_revision", 0) + 1
+
 HBA_INDEX = "https://jdih.esdm.go.id/dokumen/index?DokumenSearch%5Bjudul%5D=Harga+Mineral+Logam+Acuan+dan+Harga+Batubara+Acuan&page=1&per-page=100"
 
 def parse_hba_pdf(pdf_bytes):
@@ -463,7 +564,7 @@ if "auto_reason" not in st.session_state:
 if first_load:
     try:
         new = collect_public()
-        st.session_state.frame = new
+        st.session_state.frame = merge_auto_with_manual(st.session_state.frame, new)
         st.session_state.last_refresh = datetime.now(ZoneInfo("Asia/Jakarta")).strftime("%d/%m/%Y %H:%M GMT+7")
     except (requests.RequestException, ValueError):
         pass
@@ -482,12 +583,21 @@ if "hba_records" not in st.session_state:
     st.session_state.hba_records = []
 if "hba_checked_year" not in st.session_state:
     st.session_state.hba_checked_year = int(TODAY.year)
+if "hba_manual_frame" not in st.session_state:
+    st.session_state.hba_manual_frame = default_hba_frame()
+if "hba_editor_revision" not in st.session_state:
+    st.session_state.hba_editor_revision = 0
 if st.session_state.get("hba_autoload_year") != int(TODAY.year):
     try:
-        st.session_state.hba_records = fetch_esdm_hba(int(TODAY.year))
+        fetched = fetch_esdm_hba(int(TODAY.year))
+        st.session_state.hba_records = fetched
+        st.session_state.hba_manual_frame = merge_hba_records_into_frame(
+            st.session_state.hba_manual_frame, fetched
+        )
         st.session_state.hba_checked_year = int(TODAY.year)
         st.session_state.hba_autoload_year = int(TODAY.year)
     except requests.RequestException:
+        # Keep the editable reference values available even when JDIH cannot be reached.
         st.session_state.hba_autoload_year = int(TODAY.year)
 
 # Show the finished dashboard immediately, matching the supplied reference layout.
@@ -498,95 +608,185 @@ report_icp = report_icp_monthly = st.session_state.icp_monthly.copy()
 report_selected_months = [month for month in MONTHS
     if (pd.to_numeric(report_icp[month], errors="coerce") > 0).any()]
 report_icp = report_icp[["Crude", "Notes"] + report_selected_months]
-report_hba_records = [r for r in st.session_state.hba_records if r["year"] == report_hba_year]
-report_hba = make_hba_frame(report_hba_records, report_hba_year)
+report_hba = st.session_state.hba_manual_frame.copy()
 st.markdown("<style>.block-container{padding-top:1rem;padding-bottom:1rem;max-width:100%}</style>", unsafe_allow_html=True)
 st.markdown(preview(report_frame, report_icp_year, report_icp, updated, report_hba, report_hba_year),
             unsafe_allow_html=True)
 
 # Editing and maintenance tools are kept below the report and collapsed by default.
 with st.expander("⚙️ Pengaturan, pembaruan data, dan edit laporan"):
-    st.caption("Tabel laporan di atas tetap menjadi tampilan utama. Buka bagian ini untuk memperbarui atau mengedit data.")
+    st.caption("Data otomatis tetap menjadi sumber utama. Buka bagian ini untuk mengambil ulang data dan melengkapi hanya kolom yang belum terbaca atau perlu dikoreksi secara manual (harga, persentase, Low–High, Reason, ICP, dan HBA).")
     if st.button("🔄 Ambil ulang harga komoditas dari halaman publik", key="refresh_commodity_settings"):
         old = st.session_state.frame.set_index("Komoditas")
         try:
             new = collect_public()
+            new = merge_auto_with_manual(old.reset_index(), new)
             for i, record in new.iterrows():
                 label = record["Komoditas"]
                 for field in ("Low 1Y", "High 1Y", "Tanggal Low", "Tanggal High", "Acuan rentang", "Tanggal cek Low-High"):
-                    new.at[i, field] = old.at[label, field]
+                    if field in old.columns and str(old.at[label, field]).strip() not in ("", "nan", "None"):
+                        new.at[i, field] = old.at[label, field]
             st.session_state.frame = new
             st.session_state.last_refresh = datetime.now(ZoneInfo("Asia/Jakarta")).strftime("%d/%m/%Y %H:%M GMT+7")
             st.rerun()
         except (requests.RequestException, ValueError) as exc:
             st.warning(f"Halaman publik tidak dapat dibaca sekarang: {exc}")
 
-    with st.expander("✏️ Isi Low–High TE 1 Year, tanggal cek, dan edit laporan"):
+    with st.expander("✏️ Edit manual seluruh harga komoditas, persentase, Low–High, dan Reason"):
+        st.caption("Pengambilan data publik tetap berjalan otomatis. Gunakan tabel ini sebagai pelengkap: isi sel yang kosong atau koreksi nilai yang perlu diperbaiki. Saat mengambil data ulang, nilai baru dari sumber publik akan diperbarui; jika sumber tidak mengembalikan nilai untuk suatu kolom, isian sebelumnya dipertahankan. Kolom Komoditas tetap dikunci.")
         edited = st.data_editor(
-            st.session_state.frame, hide_index=True, use_container_width=True,
-            disabled=["Komoditas", "Status", "Acuan rentang"],
-            column_config={"Reason": st.column_config.TextColumn("Reason", width="large"),
-                           "Link berita": st.column_config.LinkColumn("Link berita"),
-                           "Tanggal Low": st.column_config.TextColumn("Tanggal Low (YYYY-MM-DD)"),
-                           "Tanggal High": st.column_config.TextColumn("Tanggal High (YYYY-MM-DD)"),
-                           "Tanggal cek Low-High": st.column_config.TextColumn("Tanggal cek Low-High (YYYY-MM-DD)")},
-            key=f"editor_{st.session_state.editor_revision}",
+            st.session_state.frame.copy(deep=True),
+            hide_index=True,
+            use_container_width=True,
+            num_rows="fixed",
+            disabled=["Komoditas"],
+            column_config={
+                "Komoditas": st.column_config.TextColumn("Komoditas"),
+                "Latest Price": st.column_config.TextColumn("Latest Price"),
+                "Unit": st.column_config.TextColumn("Unit"),
+                "Day %": st.column_config.TextColumn("Day %"),
+                "Month %": st.column_config.TextColumn("Month %"),
+                "Year %": st.column_config.TextColumn("Year %"),
+                "Low 1Y": st.column_config.TextColumn("Low 1Y"),
+                "High 1Y": st.column_config.TextColumn("High 1Y"),
+                "Tanggal Low": st.column_config.TextColumn("Tanggal Low (YYYY-MM-DD)"),
+                "Tanggal High": st.column_config.TextColumn("Tanggal High (YYYY-MM-DD)"),
+                "Reason": st.column_config.TextColumn("Reason", width="large"),
+                "Link berita": st.column_config.LinkColumn("Link berita"),
+                "Waktu sumber": st.column_config.TextColumn("Waktu sumber"),
+                "Acuan rentang": st.column_config.TextColumn("Acuan rentang"),
+                "Tanggal cek Low-High": st.column_config.TextColumn("Tanggal cek Low-High (YYYY-MM-DD)"),
+                "Status": st.column_config.TextColumn("Status"),
+            },
+            key=f"commodity_editor_{st.session_state.editor_revision}",
         )
-        edited["Reason"] = edited["Reason"].map(compact_dollars)
-        st.session_state.frame = edited
-        st.caption("Isi Low 1Y dan High 1Y dari angka terverifikasi pada seri TE yang sama, periode 1 Year. Isi tanggal sesuai sumber dengan format YYYY-MM-DD.")
+        st.session_state.frame = edited.copy()
+        st.caption("Angka persentase diisi tanpa tanda % (contoh: -0.45). Untuk harga dan Low–High, masukkan angka saja; unit ditulis di kolom Unit.")
 
     if "icp_revision" not in st.session_state:
         st.session_state.icp_revision = 0
-    with st.expander("✏️ Edit ICP per bulan"):
-        icp_year = st.number_input("Tahun ICP", min_value=2000, max_value=2100, value=report_icp_year, step=1)
+    with st.expander("✏️ Edit ICP per bulan (tambah/hapus jenis crude juga bisa)"):
+        icp_year = st.number_input("Tahun ICP", min_value=2000, max_value=2100,
+                                  value=int(st.session_state.get("icp_year_value", report_icp_year)),
+                                  step=1, key="icp_year_manual")
         st.session_state.icp_year_value = int(icp_year)
-        st.caption("Bulan yang sudah diisi harga akan otomatis muncul di laporan dan PNG.")
-        icp_edited = st.data_editor(st.session_state.icp_monthly, hide_index=True, use_container_width=True,
-            disabled=["Crude"], column_config={month: st.column_config.NumberColumn(month, min_value=0.0, format="%.2f") for month in MONTHS},
-            key=f"icp_editor_{st.session_state.icp_revision}")
-        st.session_state.icp_monthly = icp_edited
-        st.download_button("Unduh CSV ICP", icp_edited.to_csv(index=False).encode("utf-8-sig"), "icp_bulanan.csv", "text/csv")
-        icp_upload = st.file_uploader("Pulihkan CSV ICP yang pernah disimpan", type=["csv"], key="icp_upload")
-        if icp_upload is not None and st.button("Terapkan CSV ICP"):
+        st.caption("Data ICP dapat dilengkapi atau dikoreksi manual jika publikasi bulanan belum tersedia/terbaca. Edit harga per bulan, nama crude, dan keterangan; pilih Tambah baris untuk jenis crude tambahan.")
+        icp_edited = st.data_editor(
+            st.session_state.icp_monthly.copy(deep=True),
+            hide_index=True,
+            use_container_width=True,
+            num_rows="dynamic",
+            column_config={
+                "Crude": st.column_config.TextColumn("Crude", required=True),
+                "Notes": st.column_config.TextColumn("Keterangan", width="large"),
+                **{month: st.column_config.NumberColumn(month, min_value=0.0, format="%.2f") for month in MONTHS}
+            },
+            key=f"icp_editor_{st.session_state.icp_revision}",
+        )
+        st.session_state.icp_monthly = icp_edited.copy()
+        st.download_button("⬇️ Unduh CSV ICP", icp_edited.to_csv(index=False).encode("utf-8-sig"), "icp_bulanan.csv", "text/csv")
+        icp_upload = st.file_uploader("Unggah CSV ICP", type=["csv"], key="icp_upload")
+        if icp_upload is not None and st.button("Terapkan CSV ICP", key="apply_icp_csv"):
             try:
-                restored_icp = pd.read_csv(BytesIO(icp_upload.getvalue())).fillna("")
-                if len(restored_icp) != 2 or list(restored_icp["Crude"]) != ["Lalang", "Pendalian"]:
-                    raise ValueError("Gunakan CSV ICP yang diunduh dari aplikasi")
+                restored_icp = pd.read_csv(BytesIO(icp_upload.getvalue()))
+                required = ["Crude", "Notes"] + MONTHS
+                if list(restored_icp.columns) != required or len(restored_icp) < 1:
+                    raise ValueError("Kolom CSV harus Crude, Notes, Jan–Dec.")
                 for month in MONTHS:
-                    restored_icp[month] = pd.to_numeric(restored_icp[month], errors="raise").replace("", float("nan"))
+                    restored_icp[month] = pd.to_numeric(restored_icp[month], errors="coerce")
                     if (restored_icp[month].dropna() < 0).any():
-                        raise ValueError("Harga ICP harus positif")
-                st.session_state.icp_monthly = restored_icp[["Crude", "Notes"] + MONTHS]
+                        raise ValueError("Harga ICP tidak boleh negatif.")
+                st.session_state.icp_monthly = restored_icp[required]
                 st.session_state.icp_revision += 1
                 st.rerun()
             except (ValueError, KeyError, TypeError) as exc:
                 st.error(f"CSV ICP tidak dapat dipakai: {exc}")
 
-    with st.expander("⛏️ Harga Batu Bara Acuan (HBA) – ESDM"):
-        hba_year = st.number_input("Tahun HBA", min_value=2020, max_value=2100, value=report_hba_year, step=1, key="hba_year_input")
+    with st.expander("⛏️ Harga Batu Bara Acuan (HBA) – ESDM", expanded=True):
+        hba_year = st.number_input("Tahun HBA", min_value=2020, max_value=2100,
+                                  value=report_hba_year, step=1, key="hba_year_input")
+        st.caption("Data otomatis dari keputusan ESDM tetap diutamakan. Jika ada periode/bulan yang belum terbaca, isi sel tersebut secara manual. Nilai yang berhasil diambil dari ESDM akan diperbarui, sedangkan sel yang tidak tersedia tetap mempertahankan isian sebelumnya.")
         if st.button("🔄 Ambil / perbarui HBA dari ESDM", key="fetch_hba"):
             try:
                 with st.spinner("Membaca keputusan HBA dari JDIH Kementerian ESDM..."):
-                    st.session_state.hba_records = fetch_esdm_hba(int(hba_year))
+                    fetched = fetch_esdm_hba(int(hba_year))
+                    st.session_state.hba_records = fetched
                     st.session_state.hba_checked_year = int(hba_year)
+                    if int(hba_year) == int(TODAY.year):
+                        st.session_state.hba_manual_frame = merge_hba_records_into_frame(
+                            st.session_state.hba_manual_frame, fetched
+                        )
+                if fetched:
+                    st.success(f"Berhasil membaca {len(fetched)} penetapan periode HBA dari JDIH ESDM.")
+                else:
+                    st.warning("Dokumen HBA belum berhasil dibaca dari JDIH. Anda tetap dapat mengisi tabel secara manual.")
                 st.rerun()
             except requests.RequestException as exc:
-                st.error(f"Sumber JDIH ESDM belum dapat diakses: {exc}")
-        hba_year_records = [r for r in st.session_state.hba_records if r["year"] == int(hba_year)]
-        hba_frame = make_hba_frame(hba_year_records, int(hba_year))
-        st.dataframe(hba_frame, hide_index=True, use_container_width=True,
-                     column_config={m: st.column_config.NumberColumn(m, format="$%.2f") for m in HBA_MONTHS})
-        st.caption("Sumber: JDIH Kementerian ESDM. Sel kosong berarti dokumen belum ditemukan/terbaca, bukan harga nol.")
-        if hba_year_records:
-            st.download_button("Unduh CSV HBA", hba_frame.to_csv(index=False).encode("utf-8-sig"),
-                               f"hba_esdm_{int(hba_year)}.csv", "text/csv")
+                st.warning(f"Sumber JDIH ESDM belum dapat diakses: {exc}. Anda tetap dapat mengisi tabel secara manual.")
 
-    with st.expander("💾 Simpan / pulihkan Low–High"):
+        hba_edit = st.data_editor(
+            st.session_state.hba_manual_frame.copy(deep=True),
+            hide_index=True,
+            use_container_width=True,
+            num_rows="fixed",
+            disabled=["Coal", "Periode"],
+            column_config={
+                "Coal": st.column_config.TextColumn("Coal"),
+                "Periode": st.column_config.TextColumn("Periode"),
+                **{m: st.column_config.NumberColumn(m, min_value=0.0, format="%.2f") for m in HBA_MONTHS}
+            },
+            key=f"hba_manual_editor_{st.session_state.hba_editor_revision}",
+        )
+        st.session_state.hba_manual_frame = hba_edit.copy()
+        st.caption("Cara mengisi: klik sel bulan yang masih kosong/—, masukkan harga USD/ton, lalu tekan Enter. Perubahan langsung digunakan pada tabel laporan di atas setelah aplikasi memuat ulang.")
+        col_a, col_b = st.columns(2)
+        with col_a:
+            st.download_button("⬇️ Unduh data HBA (CSV)",
+                               hba_edit.to_csv(index=False).encode("utf-8-sig"),
+                               f"hba_manual_{int(hba_year)}.csv", "text/csv")
+        with col_b:
+            hba_upload = st.file_uploader("Unggah CSV HBA untuk memulihkan / menambah data", type=["csv"], key="hba_csv_upload")
+            if hba_upload is not None and st.button("Terapkan CSV HBA", key="apply_hba_csv"):
+                try:
+                    restored_hba = pd.read_csv(BytesIO(hba_upload.getvalue()))
+                    expected = ["Coal", "Periode"] + HBA_MONTHS
+                    if list(restored_hba.columns) != expected or len(restored_hba) != 6:
+                        raise ValueError("Format CSV harus berasal dari tombol Unduh data HBA.")
+                    if set(restored_hba["Coal"]) != {"HBA 1", "HBA 2", "HBA 3"} or set(restored_hba["Periode"]) != {"Periode I", "Periode II"}:
+                        raise ValueError("Baris HBA 1–3 dan Periode I–II tidak sesuai.")
+                    for month in HBA_MONTHS:
+                        restored_hba[month] = pd.to_numeric(restored_hba[month], errors="coerce")
+                        if (restored_hba[month].dropna() < 0).any():
+                            raise ValueError("Harga HBA tidak boleh negatif.")
+                    st.session_state.hba_manual_frame = restored_hba[expected]
+                    st.session_state.hba_editor_revision += 1
+                    st.rerun()
+                except (ValueError, KeyError, TypeError) as exc:
+                    st.error(f"CSV HBA tidak dapat dipakai: {exc}")
+
+    with st.expander("💾 Backup / pulihkan seluruh input manual"):
+        st.caption("Simpan satu file backup untuk seluruh isian: harga komoditas, persentase perubahan, Low–High, tanggal, Reason, ICP, dan HBA. Gunakan file ini untuk memulihkan isian setelah deployment atau sesi baru.")
+        st.download_button(
+            "⬇️ Unduh backup seluruh dashboard (JSON)",
+            dashboard_manual_backup(),
+            "backup_dashboard_komoditas.json",
+            "application/json",
+            key="download_full_dashboard_backup",
+        )
+        full_backup_upload = st.file_uploader("Unggah backup dashboard (JSON)", type=["json"], key="full_dashboard_backup_upload")
+        if full_backup_upload is not None and st.button("Pulihkan seluruh input dari backup", key="restore_full_dashboard_backup"):
+            try:
+                restore_dashboard_manual_backup(full_backup_upload.getvalue())
+                st.success("Seluruh input manual berhasil dipulihkan.")
+                st.rerun()
+            except (ValueError, KeyError, TypeError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                st.error(f"Backup tidak dapat dipulihkan: {exc}")
+
+    with st.expander("💾 Simpan / pulihkan Low–High saja (opsional)"):
         st.download_button("Unduh pengaturan Low–High", export_ranges(st.session_state.frame),
                            "low_high_te.json", "application/json")
-        uploaded = st.file_uploader("Unggah pengaturan yang pernah disimpan", type=["json"])
-        if uploaded is not None and st.button("Terapkan pengaturan"):
+        uploaded = st.file_uploader("Unggah pengaturan Low–High", type=["json"], key="range_json_upload")
+        if uploaded is not None and st.button("Terapkan pengaturan Low–High", key="apply_range_json"):
             try:
                 records = json.loads(uploaded.getvalue().decode("utf-8-sig"))
                 restored = restore_ranges(st.session_state.frame, records)
