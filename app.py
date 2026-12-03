@@ -15,9 +15,10 @@ import json
 import math
 import requests
 from bs4 import BeautifulSoup
+from pypdf import PdfReader
 import streamlit as st
 import report
-if getattr(report, "REPORT_VERSION", 0) != 36:
+if getattr(report, "REPORT_VERSION", 0) != 37:
     st.error("File report.py belum sesuai. Ganti app.py dan report.py dengan file dari ZIP versi 36, lalu jalankan ulang aplikasi.")
     st.stop()
 from report import preview, png, MONTHS
@@ -342,6 +343,83 @@ def collect_public():
     return pd.DataFrame(data.values(), columns=COLS)
 
 
+
+HBA_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+HBA_INDEX = "https://jdih.esdm.go.id/dokumen/index?DokumenSearch%5Bjudul%5D=Harga+Mineral+Logam+Acuan+dan+Harga+Batubara+Acuan&page=1&per-page=100"
+
+def parse_hba_pdf(pdf_bytes):
+    reader = PdfReader(BytesIO(pdf_bytes))
+    text = "\n".join(page.extract_text() or "" for page in reader.pages)
+    period_match = re.search(r"PERIODE\s+(PERTAMA|KEDUA)\s+BULAN\s+([A-Z]+)\s+TAHUN\s+(20\d{2})", text, re.I)
+    if not period_match:
+        return None
+    period = "Periode I" if period_match.group(1).upper() == "PERTAMA" else "Periode II"
+    month_name = period_match.group(2).title()
+    month_map = {m.upper(): i for i, m in enumerate(["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"], 1)}
+    month = month_map.get(month_name.upper())
+    if not month:
+        return None
+    year = int(period_match.group(3))
+    values = {}
+    patterns = {
+        "HBA 1": r"(?:Batubara|Batu Bara)\s*I\s*\(\s*5\.300\s*(?:GAR|kcal/kg GAR)?[^)]*\)\s*USD\s*/\s*ton\s*([0-9.,]+)",
+        "HBA 2": r"(?:Batubara|Batu Bara)\s*II\s*\(\s*4\.100\s*(?:GAR|kcal/kg GAR)?[^)]*\)\s*USD\s*/\s*ton\s*([0-9.,]+)",
+        "HBA 3": r"(?:Batubara|Batu Bara)\s*III\s*\(\s*3\.400\s*(?:GAR|kcal/kg GAR)?[^)]*\)\s*USD\s*/\s*ton\s*([0-9.,]+)",
+    }
+    # PDF extraction may separate the table cells; fallback to the known row labels followed by the next numeric token.
+    for label, pattern in patterns.items():
+        match = re.search(pattern, text, re.I | re.S)
+        if not match:
+            label_pattern = {"HBA 1": r"Batubara\s*I\s*\(\s*5\.300", "HBA 2": r"Batubara\s*II\s*\(\s*4\.100", "HBA 3": r"Batubara\s*III\s*\(\s*3\.400"}[label]
+            row = re.search(label_pattern + r".{0,350}?([0-9]{1,3},[0-9]{2})", text, re.I | re.S)
+            match = row
+        if match:
+            raw = match.group(1).replace(".", "").replace(",", ".")
+            try: values[label] = float(raw)
+            except ValueError: pass
+    if len(values) != 3:
+        return None
+    return {"year": year, "month": month, "period": period, **values}
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def fetch_esdm_hba(year):
+    response = requests.get(HBA_INDEX, headers=HEADERS, timeout=25)
+    response.raise_for_status()
+    soup = BeautifulSoup(response.text, "html.parser")
+    links = []
+    for anchor in soup.find_all("a", href=True):
+        href = anchor["href"]
+        if "/dokumen/download" in href and "pdf" in href.lower():
+            url = href if href.startswith("http") else "https://jdih.esdm.go.id" + href
+            if url not in links: links.append(url)
+    records = []
+    for url in links[:100]:
+        try:
+            pdf_response = requests.get(url, headers=HEADERS, timeout=25)
+            pdf_response.raise_for_status()
+            record = parse_hba_pdf(pdf_response.content)
+            if record and record["year"] == int(year):
+                record["source"] = url
+                records.append(record)
+        except Exception:
+            continue
+    # Keep the most recently published document if the index contains duplicate links.
+    unique = {}
+    for record in records:
+        unique[(record["month"], record["period"])] = record
+    return list(unique.values())
+
+def make_hba_frame(records, year):
+    rows = []
+    lookup = {(r["month"], r["period"], key): r.get(key) for r in records for key in ("HBA 1", "HBA 2", "HBA 3")}
+    for label in ("HBA 1", "HBA 2", "HBA 3"):
+        for period in ("Periode I", "Periode II"):
+            row = {"Coal": label, "Periode": period}
+            for idx, month in enumerate(HBA_MONTHS, 1): row[month] = lookup.get((idx, period, label), float("nan"))
+            rows.append(row)
+    return pd.DataFrame(rows, columns=["Coal", "Periode"] + HBA_MONTHS)
+
+
 def fmt(value, signed=False):
     try:
         number = float(str(value).replace(",", ""))
@@ -457,6 +535,37 @@ with st.expander("✏️ Edit ICP per bulan"):
             st.error(f"CSV ICP tidak dapat dipakai: {exc}")
     if st.session_state.pop("icp_upload_ok", False):
         st.success("CSV ICP berhasil diterapkan. Bulan yang terisi ditampilkan otomatis.")
+if "hba_records" not in st.session_state:
+    st.session_state.hba_records = []
+if "hba_checked_year" not in st.session_state:
+    st.session_state.hba_checked_year = int(TODAY.year)
+if st.session_state.get("hba_autoload_year") != int(TODAY.year):
+    try:
+        st.session_state.hba_records = fetch_esdm_hba(int(TODAY.year))
+        st.session_state.hba_checked_year = int(TODAY.year)
+        st.session_state.hba_autoload_year = int(TODAY.year)
+    except requests.RequestException:
+        st.session_state.hba_autoload_year = int(TODAY.year)
+with st.expander("⛏️ Harga Batu Bara Acuan (HBA) – ESDM", expanded=True):
+    hba_year = st.number_input("Tahun HBA", min_value=2020, max_value=2100, value=int(st.session_state.hba_checked_year), step=1, key="hba_year_input")
+    if st.button("🔄 Ambil / perbarui HBA dari ESDM", key="fetch_hba"):
+        try:
+            with st.spinner("Membaca keputusan HBA dari JDIH Kementerian ESDM..."):
+                st.session_state.hba_records = fetch_esdm_hba(int(hba_year))
+                st.session_state.hba_checked_year = int(hba_year)
+            if st.session_state.hba_records:
+                st.success(f"Berhasil membaca {len(st.session_state.hba_records)} penetapan periode HBA tahun {hba_year}.")
+            else:
+                st.warning("Belum ditemukan dokumen HBA yang dapat dibaca untuk tahun tersebut. Periksa halaman JDIH ESDM.")
+        except requests.RequestException as exc:
+            st.error(f"Sumber JDIH ESDM belum dapat diakses: {exc}")
+    hba_year_records = [r for r in st.session_state.hba_records if r["year"] == int(hba_year)]
+    hba_frame = make_hba_frame(hba_year_records, int(hba_year))
+    st.dataframe(hba_frame, hide_index=True, use_container_width=True, column_config={m: st.column_config.NumberColumn(m, format="$%.2f") for m in HBA_MONTHS})
+    st.caption("Sumber: JDIH Kementerian ESDM (Keputusan Menteri ESDM). Nilai ditampilkan per periode penetapan; sel kosong berarti dokumen belum ditemukan/terbaca, bukan harga nol.")
+    if hba_year_records:
+        st.download_button("Unduh CSV HBA", hba_frame.to_csv(index=False).encode("utf-8-sig"), f"hba_esdm_{int(hba_year)}.csv", "text/csv")
+
 selected_months = filled_icp_months(st.session_state.icp_monthly)
 icp_selected = st.session_state.icp_monthly[["Crude", "Notes"] + selected_months]
 updated = st.session_state.get("last_refresh", "belum dibaca")
@@ -478,7 +587,7 @@ with st.expander("💾 Simpan / pulihkan Low–High"):
         st.success("Pengaturan berhasil diterapkan. Angka kosong dapat dilengkapi melalui tabel edit.")
 
 st.markdown("### Tampilan laporan")
-st.markdown(preview(edited, icp_year, icp_selected, updated), unsafe_allow_html=True)
+st.markdown(preview(edited, icp_year, icp_selected, updated, hba_frame, int(hba_year)), unsafe_allow_html=True)
 with st.expander("Sumber dan status pembacaan"):
     st.dataframe(edited[["Komoditas", "Waktu sumber", "Tanggal cek Low-High", "Acuan rentang", "Status", "Link berita"]], hide_index=True, use_container_width=True)
 
@@ -487,6 +596,6 @@ missing_year = [str(row["Komoditas"]) for _,row in edited.iterrows() if not row[
 if missing_year:
     st.warning("Year % belum terambil untuk: " + ", ".join(missing_year) + ". Isi setelah mencocokkan halaman detail sumber.")
 
-st.download_button("⬇️ Unduh PNG", png(edited, icp_year, icp_selected, updated),
+st.download_button("⬇️ Unduh PNG", png(edited, icp_year, icp_selected, updated, hba_frame, int(hba_year)),
                    f"komoditas_{timestamp}.png", "image/png")
 st.download_button("⬇️ Unduh CSV", edited.to_csv(index=False).encode("utf-8-sig"), f"komoditas_{timestamp}.csv", "text/csv")

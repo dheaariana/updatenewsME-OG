@@ -28,3 +28,5 @@ V35: pastikan app.py dan report.py versi 35 diunggah bersama. Tanggal tetap terl
 
 
 V36: hasil terjemahan kosong, null, atau teks None tidak lagi diterima dan tidak disimpan sebagai terjemahan yang berhasil. Klik ambil data untuk mencoba lagi. Jika layanan gratis gagal, aplikasi menampilkan pesan bahasa Indonesia dan tautan sumber di status.
+
+V37: tabel Harga Batu Bara Acuan (HBA I 5.300 GAR, HBA II 4.100 GAR, HBA III 3.400 GAR) ditambahkan. Gunakan tombol Ambil/perbarui HBA untuk membaca keputusan penetapan dari JDIH ESDM, ditampilkan per bulan dan Periode I/II. Data kosong tidak diisi estimasi. HBA ikut tampil di laporan dan PNG serta dapat diunduh sebagai CSV. Scraping memerlukan akses internet ke JDIH ESDM dan pypdf.
