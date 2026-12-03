@@ -59,7 +59,7 @@ def updated_label(value):
         return "(Updated: " + str(value) + ")"
 
 
-def preview(frame, year, icp, updated, hba=None, hba_year=None):
+def preview(frame, year, icp, updated, hba=None):
     updated = updated_label(updated)
     css='''<style>.commodity-report{overflow-x:auto}.commodity-report table{width:100%;min-width:1200px;border-collapse:collapse;table-layout:fixed;font-family:Arial,sans-serif;color:#171717}.commodity-report th{text-align:center!important;vertical-align:middle}.commodity-report th,.commodity-report td{border:1px solid #333;padding:10px 8px}.commodity-report td{background:#fff8f2;vertical-align:middle;text-align:center}.commodity-report .blue{background:#6b9ce4;color:white}.commodity-report .source{background:#3977c9;color:white;font-size:12px}.commodity-report .name{text-align:left;font-weight:bold}.commodity-report .reason{text-align:center;line-height:1.4;overflow-wrap:anywhere;font-size:14px}.commodity-report .green{background:#6aa64b;color:white}.commodity-report .month{background:#97c47d;color:white}.commodity-report .bar{height:12px;border:1px solid #ddd;border-radius:8px;background:#eeede7;position:relative;margin:34px 8px 6px}.commodity-report .marker{position:absolute;top:-4px;height:22px;width:4px;background:#598c7b;transform:translateX(-50%);border-radius:2px}.commodity-report .last{position:absolute;top:-24px;transform:translateX(-50%);color:#598c7b;font-weight:bold;font-size:12px;white-space:nowrap}.commodity-report .bounds{display:flex;justify-content:space-between;font-size:11px;color:#555}.commodity-report .quote{font-size:10px;color:#666;display:block;margin-top:7px}</style>'''
     h=css+'<div class="commodity-report"><table><colgroup>'+''.join(f'<col style="width:{w}%">' for w in [13,14,9,9,9,25,21])+'</colgroup>'
@@ -84,17 +84,17 @@ def preview(frame, year, icp, updated, hba=None, hba_year=None):
     h+=f'<tr><th class="green" colspan="{total}">Indonesian Crude Price {year} (USD/bbl)<br><small>(Source: Kementerian ESDM, Updated: Monthly)</small></th></tr><tr class="month"><th>Crude</th>'+''.join(f'<th>{escape(m)}</th>' for m in icp.columns[2:])+'</tr>'
     for _,r in icp.iterrows():
         h+=f'<tr><td class="name">{escape(str(r["Crude"]))}<br><small style="font-weight:normal">{escape(str(r["Notes"]))}</small></td>'+''.join(f'<td>{fmt(r[m],local=True)}</td>' for m in icp.columns[2:])+'</tr>'
-    h+='</table><table><colgroup><col style="width:13%"><col style="width:10%">'+''.join('<col>' for _ in MONTHS)+'</colgroup>'
-    h+=f'<tr><th class="source" colspan="14" style="background:#a76727">Harga Batu Bara Acuan {hba_year or year} (USD/ton)<br><small>(Source: Kementerian ESDM, Updated: sesuai penetapan)</small></th></tr>'
-    h+='<tr style="background:#d69b51;color:white"><th>Coal</th><th>Periode</th>'+''.join(f'<th>{m}</th>' for m in MONTHS)+'</tr>'
-    if hba is not None and len(hba):
+    h+='</table>'
+    if hba is not None:
+        h+='<table><colgroup><col style="width:10%"><col style="width:10%">'+''.join('<col>' for _ in MONTHS)+'</colgroup>'
+        h+=f'<tr><th class="source" colspan="14" style="background:#a76524;font-size:20px">Harga Batu Bara Acuan {year} (USD/ton)<br><small>(Source: Kementerian ESDM, Updated: Monthly)</small></th></tr>'
+        h+='<tr class="month" style="background:#d69a4a"><th>Coal</th><th>Periode</th>'+''.join(f'<th>{escape(m)}</th>' for m in MONTHS)+'</tr>'
         for _,r in hba.iterrows():
-            h+=f'<tr><td class="name">{escape(str(r["Coal"]))}</td><td>{escape(str(r["Periode"]))}</td>'+''.join(f'<td>{fmt(r[m],local=True)}</td>' for m in MONTHS)+'</tr>'
-    else:
-        h+='<tr><td colspan="14">Data HBA belum diambil dari JDIH ESDM</td></tr>'
-    return h+'</table></div>'
+            h+=f'<tr><td class="name">{escape(str(r["Coal"]))}<br><small style="font-weight:normal">{escape(str(r["Calorie"]))}</small></td><td>{escape(str(r["Periode"]))}</td>'+''.join(f'<td>{fmt(r[m],local=True)}</td>' for m in MONTHS)+'</tr>'
+        h+='</table>'
+    return h+'</div>' 
 
-def png(frame,year,icp,updated,hba=None,hba_year=None):
+def png(frame,year,icp,updated,hba=None):
     updated = updated_label(updated)
     widths=[260,280,180,180,180,500,420];edges=[20]
     for w in widths:edges.append(edges[-1]+w)
@@ -126,7 +126,7 @@ def png(frame,year,icp,updated,hba=None,hba_year=None):
         return lines or ['—']
     reasons=[wrap(reason_text(r['Reason']),widths[5]-28) for _,r in frame.iterrows()]
     heights=[max(180,len(lines)*26+26) for lines in reasons]
-    total=70+85+sum(heights)+70+38+2*85+30+70+38+6*52+30
+    total=70+85+sum(heights)+70+38+2*85+30+(70+38+6*58+25 if hba is not None else 0)
     ax.set_ylim(0,total);fig.set_size_inches(20,max(10,total/110))
     y=total-15
     box(20,y-70,width-40,70,'#3977c9');txt(width/2,y-25,'Changes in Commodity Prices',19,'white',True);txt(width/2,y-52,'(Source: tradingeconomics.com)',10,'white');y-=70
@@ -167,18 +167,17 @@ def png(frame,year,icp,updated,hba=None,hba_year=None):
         for n,line in enumerate(wrap(r['Notes'],first-20,9)):txt(30,y-42-n*16,line,9,ha='left')
         for j,m in enumerate(months):box(20+first+j*cell,y-85,cell,85,'#fff8f2');txt(20+first+(j+.5)*cell,y-42,fmt(r[m],local=True),12)
         y-=85
-    box(20,y-70,width-40,70,'#a76727');txt(width/2,y-25,f'Harga Batu Bara Acuan {hba_year or year} (USD/ton)',16,'white',True);txt(width/2,y-52,'(Source: Kementerian ESDM, JDIH)',10,'white');y-=70
-    months=MONTHS; first=widths[0]; second=150; cell=(width-40-first-second)/12
-    for x,w,label in [(20,first,'Coal'),(20+first,second,'Periode')]:box(x,y-38,w,38,'#d69b51');txt(x+w/2,y-19,label,12,'white',True)
-    for j,m in enumerate(months):box(20+first+second+j*cell,y-38,cell,38,'#d69b51');txt(20+first+second+(j+.5)*cell,y-19,m,10,'white',True)
-    y-=38
-    if hba is not None and len(hba):
+    if hba is not None:
+        box(20,y-70,width-40,70,'#a76524');txt(width/2,y-25,f'Harga Batu Bara Acuan {year} (USD/ton)',16,'white',True);txt(width/2,y-52,'(Source: Kementerian ESDM, Updated: Monthly)',10,'white');y-=70
+        first=155;second=125;cell=(width-40-first-second)/12
+        box(20,y-38,first+second,38,'#d69a4a');txt(20+(first+second)/2,y-19,'Coal / Periode',12,'white',True)
+        for j,m in enumerate(MONTHS):
+            x=20+first+second+j*cell;box(x,y-38,cell,38,'#d69a4a');txt(x+cell/2,y-19,m,10,'white',True)
+        y-=38
         for _,r in hba.iterrows():
-            for x,w in [(20,first),(20+first,second)]:box(x,y-52,w,52,'#fff8f2')
-            txt(30,y-26,r['Coal'],11,bold=True,ha='left');txt(20+first+second/2,y-26,r['Periode'],10)
-            for j,m in enumerate(months):
-                box(20+first+second+j*cell,y-52,cell,52,'#fff8f2');txt(20+first+second+(j+.5)*cell,y-26,fmt(r[m],local=True),9)
-            y-=52
-    else:
-        box(20,y-52,width-40,52,'#fff8f2');txt(width/2,y-26,'Data HBA belum diambil dari JDIH ESDM',11);y-=52
+            box(20,y-58,first,58,'#fff8f2');txt(28,y-19,r['Coal'],11,bold=True,ha='left');txt(28,y-39,r['Calorie'],8,ha='left')
+            box(20+first,y-58,second,58,'#fff8f2');txt(20+first+second/2,y-29,r['Periode'],10)
+            for j,m in enumerate(MONTHS):
+                x=20+first+second+j*cell;box(x,y-58,cell,58,'#fff8f2');txt(x+cell/2,y-29,fmt(r[m],local=True),9)
+            y-=58
     out=BytesIO();fig.savefig(out,format='png',facecolor='white');plt.close(fig);return out.getvalue()
